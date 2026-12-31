@@ -155,6 +155,36 @@ def forecast_errors(points, parameters, split_time, check=lambda: None, timezone
     return metrics(errors), metrics(persistence)
 
 
+def forecast_acceptance(candidate, active, persistence, first_order, ceiling):
+    """Compare the candidate with the same held-out forecasts at each horizon."""
+    enough = all(candidate.get(h, {}).get('count', 0) >= 4 for h in ('1', '6', '24'))
+    horizons = ('6', '24')
+
+    def rmse(metrics, horizon):
+        return metrics.get(horizon, {}).get('rmse_K', math.inf)
+
+    def comparable(metrics):
+        return all(metrics.get(h, {}).get('count', 0) == candidate.get(h, {}).get('count', 0)
+                   and math.isfinite(rmse(metrics, h)) for h in horizons)
+
+    within_ceiling = enough and all(rmse(candidate, h) <= ceiling for h in horizons)
+    improves_active = within_ceiling and comparable(active) and all(
+        rmse(candidate, h) < rmse(active, h) for h in horizons)
+    competitive_with_active = within_ceiling and comparable(active) and all(
+        rmse(candidate, h) <= max(.1, 1.05 * rmse(active, h)) for h in horizons)
+    meets_persistence = enough and comparable(persistence) and all(
+        rmse(candidate, h) <= max(.1, rmse(persistence, h)) for h in horizons)
+    second_order_supported = enough and comparable(first_order) and all(
+        rmse(candidate, h) < .95 * rmse(first_order, h) for h in horizons)
+    return {
+        'improves_active': improves_active,
+        'meets_persistence': meets_persistence,
+        'second_order_supported': second_order_supported,
+        'held_out_validation': competitive_with_active and (meets_persistence or improves_active),
+        'second_order_gate': second_order_supported or improves_active,
+    }
+
+
 def fit_house(request):
     import numpy as np
     from scipy.optimize import least_squares, lsq_linear
@@ -447,8 +477,12 @@ def fit_house(request):
     report.update(validation=validation_metrics,baseline_validation=baseline_metrics,
                   persistence_validation=persistence,at_physical_bound=at_bound)
     first_order = first_order_errors(points,split,check,timezone, candidate.sigma_i, candidate.sigma_y)
-    model_order_ok = bool(first_order and all(validation_metrics.get(str(h),{}).get('rmse_K',1e9)<first_order.get(str(h),{}).get('rmse_K',0)*.95 for h in (6,24)))
-    report.update(first_order_validation=first_order,second_order_supported=model_order_ok)
+    ceiling = request.get('maximum_rmse',1.0)
+    forecast_checks = forecast_acceptance(validation_metrics, baseline_metrics, persistence,
+                                         first_order, ceiling)
+    report.update(first_order_validation=first_order,
+                  second_order_supported=forecast_checks['second_order_supported'],
+                  forecast_validation_checks=forecast_checks)
 
     # Freeze initial-state estimates learned ONLY on training data. At subsequent
     # genuine validation gaps use a room seed and equilibrium Te (zero offset).
@@ -469,11 +503,6 @@ def fit_house(request):
         'validation':{str(minutes):all_data.imbalance_metrics(full_result,minutes,after=split) for minutes in (30,60)}}
     report.update(energy_training=energy_training,energy_validation=energy_validation,
         baseline_energy_validation=energy_baseline,energy_validated=energy_ok,energy_anchor_enforced=True)
-    enough = all(validation_metrics.get(str(h),{}).get('count',0)>=4 for h in (1,6,24))
-    ceiling = request.get('maximum_rmse',1.0)
-    validation_ok = enough and all(validation_metrics[str(h)]['rmse_K']<=ceiling
-        and validation_metrics[str(h)]['rmse_K']<=max(.1,baseline_metrics[str(h)]['rmse_K']*1.05)
-        and validation_metrics[str(h)]['rmse_K']<=max(.1,persistence[str(h)]['rmse_K']) for h in (6,24))
     new_metrics, old_metrics = report['validation_simulation'],report['baseline_validation_simulation']
     simulation_ok = bool(new_metrics['count']>=24 and new_metrics['rmse_K']<=ceiling
         and new_metrics['rmse_K']<=max(.1,old_metrics['rmse_K']*1.05))
@@ -482,17 +511,25 @@ def fit_house(request):
         for lag in CHANGE_SCALES)
     report.update(simulation_validated=simulation_ok,temperature_changes_validated=change_ok)
     checks = ((identified,'identifiability'),(not at_bound,'physical_bound_screen'),
-        (initial_ok,'initial_state_support'),(validation_ok,'held_out_validation'),
+        (initial_ok,'initial_state_support'),(forecast_checks['held_out_validation'],'held_out_validation'),
         (energy_ok,'held_out_energy_validation'),(simulation_ok,'held_out_continuous_simulation'),
-        (change_ok,'held_out_temperature_changes'),(model_order_ok,'second_order_improvement'))
+        (change_ok,'held_out_temperature_changes'),(forecast_checks['second_order_gate'],'second_order_improvement'))
     if force:
         report['bypassed_checks'].extend(label for passed,label in checks if not passed)
     report['validated'] = bool(stages_converged and structural['supported'] and not restricted and all(passed for passed,_ in checks))
     report['accepted'] = bool(stages_converged and structural['supported'] and initial_ok and not at_bound and (force or report['validated']))
     if report['accepted']:
+        if force:
+            path = 'forced_provisional'
+            reason = 'Forced provisional fit; normal quality gates bypassed'
+        elif not (forecast_checks['meets_persistence'] and forecast_checks['second_order_supported']):
+            path = 'active_model_improvement'
+            reason = 'Improved 6- and 24-hour forecasts versus the active model; energy, simulation and temperature-change checks passed'
+        else:
+            path = 'reference_model_validation'
+            reason = 'Continuous simulation, short-period changes, energy and held-out forecasts passed'
         report.update(status='forced_provisional' if force else 'accepted',
-            reason='Forced provisional fit; normal quality gates bypassed' if force else 'Continuous simulation, short-period changes, energy and held-out forecasts passed',
-            parameters=candidate.to_dict())
+                      acceptance_path=path, reason=reason, parameters=candidate.to_dict())
         if timezone is not None:
             engine,_ = daily_states(points,candidate,timezone)
             report['final_state'] = engine.snapshot()

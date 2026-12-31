@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2
+
+- Accept a house fit that improves both 6-hour and 24-hour temperature RMSE
+  against the active model, provided it passes the physical, energy and
+  short-term validation checks.
+- Report the acceptance path and scores against the reference models.
+
 ## 0.8.1
 
 - Make floor-fit baseline worsening allowance and minimum error allowance configurable, retaining the existing 5% and 0.05 K defaults.

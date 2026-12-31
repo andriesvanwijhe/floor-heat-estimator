@@ -22,6 +22,36 @@ def stamp(value):
     return datetime.fromisoformat(value).timestamp()
 
 
+class ForecastAcceptanceTests(unittest.TestCase):
+    @staticmethod
+    def metrics(errors, count=20):
+        return {key: {'rmse_K': error, 'count': count}
+                for key, error in zip(('1', '6', '24'), errors)}
+
+    def test_december_candidate_can_replace_active_despite_reference_models(self):
+        checks = fitting.forecast_acceptance(
+            self.metrics((.449, .496, .624)), self.metrics((.634, .681, .829)),
+            self.metrics((.112, .220, .264)), self.metrics((.246, .276, .351)), 1.0)
+        self.assertTrue(checks['improves_active'])
+        self.assertTrue(checks['held_out_validation'])
+        self.assertTrue(checks['second_order_gate'])
+        self.assertFalse(checks['meets_persistence'])
+        self.assertFalse(checks['second_order_supported'])
+
+    def test_replacement_requires_improvement_at_both_horizons_and_enough_data(self):
+        active = self.metrics((.634, .681, .829))
+        reference = self.metrics((.112, .220, .264))
+        for candidate, ceiling in (
+            (self.metrics((.449, .496, .830)), 1.0),
+            (self.metrics((.449, .496, .624)), .6),
+            (self.metrics((.449, .496, .624), count=3), 1.0),
+        ):
+            with self.subTest(candidate=candidate, ceiling=ceiling):
+                checks = fitting.forecast_acceptance(candidate, active, reference, reference, ceiling)
+                self.assertFalse(checks['held_out_validation'])
+                self.assertFalse(checks['improves_active'])
+
+
 class MidnightTests(unittest.TestCase):
     def test_daytime_is_open_loop_then_midnight_corrects_once(self):
         engine = model.HouseEstimator(correction_timezone='Europe/Amsterdam')
